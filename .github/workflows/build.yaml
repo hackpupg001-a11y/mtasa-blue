@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       target:
-        description: "Build cho hệ điều hành nào (GUI chỉ chạy trên Windows; Linux chỉ build bản dòng lệnh --cli)"
+        description: "Build cho hệ điều hành nào (GUI chỉ chạy trên Windows 7+; Linux chỉ build bản dòng lệnh --cli)"
         required: true
         type: choice
         default: windows
@@ -101,8 +101,10 @@ jobs:
           echo "Thư mục project: $DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Cài Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Cài Rust (nightly + rust-src cho Windows 7)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
 
       - name: Tạo Cargo.lock (nếu source chưa có)
         shell: bash
@@ -133,7 +135,33 @@ jobs:
           set -euo pipefail
           rustc --version
           cargo --version
-          cargo build --release
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            RUSTFLAGS="-C target-feature=+crt-static" \
+              cargo build --release --target x86_64-win7-windows-msvc -Z build-std=std,panic_unwind
+          else
+            cargo build --release
+          fi
+
+      - name: Kiểm tra PE imports tương thích Windows 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          $exe = "target/x86_64-win7-windows-msvc/release/rslt_tool.exe"
+          Get-Item $exe
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if ($dumpbin) {
+            $imports = & $dumpbin /imports $exe | Out-String
+            $forbidden = @("api-ms-win-core-synch-l1-2-0.dll", "bcryptprimitives.dll", "VCRUNTIME140.dll", "WaitOnAddress", "GetSystemTimePreciseAsFileTime")
+            foreach ($f in $forbidden) {
+              if ($imports -match [regex]::Escape($f)) {
+                throw "Phát hiện import không tương thích Windows 7: $f"
+              }
+            }
+            Write-Host "OK: rslt_tool.exe sạch, tương thích Windows 7!"
+          }
 
       - name: Đóng gói artifact
         id: pack
@@ -141,20 +169,27 @@ jobs:
         working-directory: ${{ steps.locate.outputs.dir }}
         run: |
           set -euo pipefail
-          EXT=""
-          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
           PKG="rslt_tool-${RUNNER_OS}"
           OUT="$GITHUB_WORKSPACE/dist/$PKG"
           rm -rf "$GITHUB_WORKSPACE/dist"
           mkdir -p "$OUT"
-          cp "target/release/rslt_tool${EXT}" "$OUT/"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="target/x86_64-win7-windows-msvc/release/rslt_tool.exe"
+            BIN_NAME="rslt_tool.exe"
+          else
+            BIN="target/release/rslt_tool"
+            BIN_NAME="rslt_tool"
+          fi
+          cp "$BIN" "$OUT/"
           if [ -f README.md ]; then cp README.md "$OUT/README.md"; fi
           if [ -f Cargo.lock ]; then cp Cargo.lock "$OUT/Cargo.lock.buildok"; fi
           echo "name=$PKG" >> "$GITHUB_OUTPUT"
           {
             echo "### Build xong: \`$PKG\`"
-            echo "- \`rslt_tool${EXT}\`"
-            if [ "$RUNNER_OS" != "Windows" ]; then
+            echo "- \`$BIN_NAME\`"
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              echo "- Target: \`x86_64-win7-windows-msvc\` (+crt-static, chạy trực tiếp trên Windows 7+)"
+            else
               echo "- Bản Linux chỉ có chế độ dòng lệnh: \`rslt_tool --cli in.xlsx out.xlsx <RESULT> [--gage] [--all]\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
