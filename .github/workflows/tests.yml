@@ -1,41 +1,352 @@
-name: "Tests"
+name: Tạo bộ cài Rust Offline (Windows 10) + Vendor rslt_tool
 
 on:
-  push:
-    branches: ["master", "tests"]
-  pull_request:
-    branches: ["master"]
   workflow_dispatch:
+    inputs:
+      drive_url:
+        description: "(Tùy chọn) Link Google Drive tới file .zip hoặc thư mục chứa source rslt_tool để đóng gói sẵn thư viện (cargo vendor). Để trống nếu chỉ cần bộ cài Rust offline."
+        required: false
+        default: ""
+        type: string
+      toolchain:
+        description: "Chọn bộ biên dịch cho Windows 10: gnu (khuyên dùng - tích hợp sẵn linker MinGW, không cần Visual Studio) hoặc msvc (cần máy Win 10 đã cài sẵn Visual Studio C++ Build Tools)"
+        required: true
+        type: choice
+        default: gnu
+        options:
+          - gnu
+          - msvc
+      rust_version:
+        description: "Phiên bản Rust cần tải (để 'stable' lấy bản mới nhất, hoặc nhập số cụ thể ví dụ '1.85.0')"
+        required: false
+        default: "stable"
+        type: string
+      verify_offline_build:
+        description: "Build thử --offline ngay trên CI (khi có link source) để đảm bảo 100% không thiếu crate khi mang về Win 10"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 jobs:
-  client-tests:
-    name: Client Tests (x86 Debug)
+  pack-rust-offline-win10:
+    name: Đóng gói Rust Offline Win10 (${{ inputs.toolchain }})
     runs-on: windows-latest
+    timeout-minutes: 45
+
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Cài Rust toolchain khớp mục tiêu trên runner
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust_version || 'stable' }}-x86_64-pc-windows-${{ inputs.toolchain }}
 
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Generate project files
-        shell: cmd
+      - name: Xác định phiên bản Rust và tải bộ cài đặt Offline (.msi)
+        id: rust_msi
+        shell: bash
+        env:
+          TOOLCHAIN_ABI: ${{ inputs.toolchain }}
         run: |
-          utils\premake5.exe install_cef
-          utils\premake5.exe install_unifont
-          utils\premake5.exe install_discord
-          utils\premake5.exe vs2026
+          set -euo pipefail
+          RUST_VER=$(rustc --version | awk '{print $2}')
+          TARGET="x86_64-pc-windows-${TOOLCHAIN_ABI}"
+          MSI_NAME="rust-${RUST_VER}-${TARGET}.msi"
+          MSI_URL="https://static.rust-lang.org/dist/${MSI_NAME}"
+          PKG_NAME="rust-offline-win10-${TOOLCHAIN_ABI}-${RUST_VER}"
+          OUT_DIR="$GITHUB_WORKSPACE/dist/${PKG_NAME}"
 
-      - name: Build Tests_Client
-        shell: cmd
-        run: msbuild Build\Tests_Client.vcxproj /p:Configuration=Debug /p:Platform=Win32 /p:PlatformToolset=v143 /nologo /v:minimal
+          echo "Rust version: $RUST_VER"
+          echo "Target: $TARGET"
+          echo "Downloading: $MSI_URL"
 
-      - name: Run tests
-        run: Bin\tests\Tests_Client_d.exe --gtest_output=xml:Bin\tests\test_results.xml
+          rm -rf "$GITHUB_WORKSPACE/dist"
+          mkdir -p "$OUT_DIR/installer"
 
-      - name: Upload test results
-        if: always()
+          curl -fSL --retry 3 --retry-delay 5 "$MSI_URL" -o "$OUT_DIR/installer/${MSI_NAME}"
+          curl -fSL --retry 3 --retry-delay 5 "${MSI_URL}.sha256" -o "$OUT_DIR/installer/${MSI_NAME}.sha256"
+
+          (cd "$OUT_DIR/installer" && sha256sum -c "${MSI_NAME}.sha256")
+
+          {
+            echo "version=${RUST_VER}"
+            echo "target=${TARGET}"
+            echo "msi_name=${MSI_NAME}"
+            echo "pkg_name=${PKG_NAME}"
+            echo "out_dir=${OUT_DIR}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cài Python (tải source từ Google Drive)
+        if: ${{ inputs.drive_url != '' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tải source rslt_tool từ Google Drive
+        if: ${{ inputs.drive_url != '' }}
+        shell: bash
+        env:
+          DRIVE_URL: ${{ inputs.drive_url }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade gdown
+          rm -rf _dl && mkdir -p _dl
+          FILE_ID=""
+          if [[ "$DRIVE_URL" =~ /d/([A-Za-z0-9_-]+) ]]; then FILE_ID="${BASH_REMATCH[1]}"; fi
+          if [ -z "$FILE_ID" ] && [[ "$DRIVE_URL" =~ [?\&]id=([A-Za-z0-9_-]+) ]]; then FILE_ID="${BASH_REMATCH[1]}"; fi
+          ok=0
+          for attempt in 1 2 3; do
+            echo "== Lần tải $attempt =="
+            if [[ "$DRIVE_URL" == *"/folders/"* ]]; then
+              gdown --folder "$DRIVE_URL" -O _dl && ok=1 && break
+            elif [ -n "$FILE_ID" ]; then
+              echo "File ID: $FILE_ID"
+              gdown "https://drive.google.com/uc?id=${FILE_ID}" -O _dl/source.zip && ok=1 && break
+            else
+              echo "::error::Không đọc được ID file từ link. Dán link dạng https://drive.google.com/file/d/<ID>/view"
+              exit 1
+            fi
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::Không tải được từ Google Drive."
+            exit 1
+          fi
+          ls -la _dl
+
+      - name: Giải nén và tìm Cargo.toml của rslt_tool
+        if: ${{ inputs.drive_url != '' }}
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _src && mkdir -p _src
+          shopt -s nullglob
+          zips=(_dl/*.zip)
+          if (( ${#zips[@]} )); then
+            for z in "${zips[@]}"; do
+              python -m zipfile -t "$z" >/dev/null
+              python -m zipfile -e "$z" _src
+            done
+          else
+            cp -r _dl/. _src/
+          fi
+
+          CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' -exec grep -l '^name *= *"rslt_tool"' {} + | awk '{ print length($0) " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)
+          if [ -z "$CARGO" ]; then
+            CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' | awk '{ print length($0) " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)
+          fi
+          if [ -z "$CARGO" ]; then
+            echo "::error::Không thấy Cargo.toml trong source đã giải nén."
+            exit 1
+          fi
+          DIR=$(dirname "$CARGO")
+          echo "Thư mục project: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Tải toàn bộ crates offline (cargo vendor) và cấu hình .cargo/config.toml
+        if: ${{ inputs.drive_url != '' }}
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+          fi
+
+          rm -rf vendor
+          mkdir -p .cargo
+          if [ -f .cargo/config.toml ]; then
+            cp .cargo/config.toml .cargo/config.toml.bak
+          fi
+
+          # Xuất toàn bộ crates vào thư mục vendor/ và ghi cấu hình offline
+          cargo vendor --locked vendor > .cargo/vendor_snippet.toml
+          {
+            echo "[net]"
+            echo "offline = true"
+            echo ""
+            cat .cargo/vendor_snippet.toml
+          } > .cargo/config.toml
+          rm -f .cargo/vendor_snippet.toml
+
+          echo "Đã vendor xong $(find vendor -maxdepth 1 -mindepth 1 -type d | wc -l) crates."
+
+      - name: Kiểm tra build offline thực tế (cách ly Cargo registry)
+        if: ${{ inputs.drive_url != '' && inputs.verify_offline_build }}
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        env:
+          OUT_DIR: ${{ steps.rust_msi.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          EMPTY_CARGO="$GITHUB_WORKSPACE/_empty_cargo_home"
+          rm -rf "$EMPTY_CARGO" && mkdir -p "$EMPTY_CARGO"
+
+          echo "== Build thử 100% offline với CARGO_HOME trống =="
+          CARGO_HOME="$EMPTY_CARGO" cargo build --release --offline --frozen
+
+          if [ -f target/release/rslt_tool.exe ]; then
+            mkdir -p "$OUT_DIR/prebuilt"
+            cp target/release/rslt_tool.exe "$OUT_DIR/prebuilt/rslt_tool.exe"
+          fi
+
+      - name: Sao chép source đã vendor vào gói offline
+        if: ${{ inputs.drive_url != '' }}
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        env:
+          OUT_DIR: ${{ steps.rust_msi.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          # Xóa target/ để gói tải về gọn nhẹ, giữ lại source + Cargo.lock + vendor/ + .cargo/
+          rm -rf target
+          mkdir -p "$OUT_DIR/project"
+          cp -a . "$OUT_DIR/project/"
+          rm -rf "$OUT_DIR/project/.git"
+
+      - name: Tạo script cài đặt (.bat) và hướng dẫn sử dụng Windows 10
+        shell: bash
+        env:
+          OUT_DIR: ${{ steps.rust_msi.outputs.out_dir }}
+          MSI_NAME: ${{ steps.rust_msi.outputs.msi_name }}
+          RUST_VER: ${{ steps.rust_msi.outputs.version }}
+          TARGET: ${{ steps.rust_msi.outputs.target }}
+          TOOLCHAIN_ABI: ${{ inputs.toolchain }}
+          HAS_PROJECT: ${{ inputs.drive_url != '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+
+          cat <<EOF > "$OUT_DIR/1_cai_dat_rust.bat"
+          @echo off
+          chcp 65001 >nul
+          echo ============================================================
+          echo   CAI DAT RUST ${RUST_VER} (${TARGET}) OFFLINE CHO WINDOWS 10
+          echo ============================================================
+          echo.
+          echo Dang mo bo cai dat: installer\\${MSI_NAME}
+          echo Hay bam Next ^> Install (giu nguyen tuy chon mac dinh Add to PATH).
+          echo.
+          msiexec /i "%~dp0installer\\${MSI_NAME}"
+          echo.
+          echo Cai xong hay DONG cua so nay, mo CMD/PowerShell MOI va kiem tra:
+          echo   rustc --version
+          echo   cargo --version
+          echo.
+          pause
+          EOF
+
+          if [ "$HAS_PROJECT" = "1" ]; then
+            cat <<'EOF' > "$OUT_DIR/2_build_offline.bat"
+          @echo off
+          chcp 65001 >nul
+          echo ============================================================
+          echo   BUILD RSLT_TOOL 100%% OFFLINE
+          echo ============================================================
+          where rustc >nul 2>&1
+          if errorlevel 1 (
+              echo [LOI] Khong tim thay rustc trong PATH!
+              echo Hay chay 1_cai_dat_rust.bat truoc, sau do mo lai file nay.
+              pause
+              exit /b 1
+          )
+          rustc --version
+          cargo --version
+          echo.
+          cd /d "%~dp0project"
+          cargo build --release --offline
+          if errorlevel 1 (
+              echo.
+              echo [LOI] Build that bai. Kiem tra thong bao loi phia tren.
+              pause
+              exit /b 1
+          )
+          echo.
+          echo ============================================================
+          echo   BUILD THANH CONG!
+          echo   File EXE nam tai: project\target\release\rslt_tool.exe
+          echo ============================================================
+          pause
+          EOF
+          fi
+
+          cat <<EOF > "$OUT_DIR/HUONG_DAN_CAI_OFFLINE.txt"
+          HƯỚNG DẪN CÀI ĐẶT VÀ BUILD RUST OFFLINE TRÊN WINDOWS 10
+          ========================================================
+          Phiên bản Rust : ${RUST_VER}
+          Target ABI     : ${TARGET}
+          File cài đặt   : installer\\${MSI_NAME}
+
+          BƯỚC 1: CÀI ĐẶT RUST OFFLINE
+          ----------------------------
+          1. Copy toàn bộ thư mục này sang máy Windows 10 (nên đặt ở đường dẫn ngắn,
+             không dấu cách, ví dụ: C:\\rust-offline).
+          2. Nhấp đúp file "1_cai_dat_rust.bat" (hoặc chạy trực tiếp file .msi trong
+             thư mục installer\\) và bấm Next -> Install.
+             - Mặc định bộ cài sẽ tự thêm Rust vào PATH hệ thống.
+          3. Mở một cửa sổ Command Prompt (CMD) hoặc PowerShell MỚI và gõ:
+               rustc --version
+               cargo --version
+             Nếu hiện đúng phiên bản ${RUST_VER} là đã cài thành công.
+          EOF
+
+          if [ "$TOOLCHAIN_ABI" = "gnu" ]; then
+            cat <<'EOF' >> "$OUT_DIR/HUONG_DAN_CAI_OFFLINE.txt"
+
+          LƯU Ý BẢN GNU:
+          - Bộ cài x86_64-pc-windows-gnu đã tích hợp sẵn linker MinGW (rust-mingw),
+            KHÔNG cần cài Visual Studio C++ Build Tools hay kết nối Internet.
+          EOF
+          else
+            cat <<'EOF' >> "$OUT_DIR/HUONG_DAN_CAI_OFFLINE.txt"
+
+          LƯU Ý BẢN MSVC:
+          - Bản x86_64-pc-windows-msvc yêu cầu máy Windows 10 đã cài sẵn
+            "Visual Studio C++ Build Tools" và "Windows 10 SDK".
+          - Nếu máy Win 10 chưa cài Visual Studio, hãy chạy lại workflow và chọn toolchain = gnu.
+          EOF
+          fi
+
+          if [ "$HAS_PROJECT" = "1" ]; then
+            cat <<'EOF' >> "$OUT_DIR/HUONG_DAN_CAI_OFFLINE.txt"
+
+          BƯỚC 2: BUILD PROJECT RSLT_TOOL OFFLINE
+          ---------------------------------------
+          1. Nhấp đúp file "2_build_offline.bat"
+             (hoặc mở CMD trong thư mục project\ và chạy: cargo build --release --offline).
+          2. Toàn bộ thư viện (crates) đã được tải sẵn trong project\vendor\
+             và cấu hình tự động trong project\.cargo\config.toml.
+          3. File sau khi build nằm tại: project\target\release\rslt_tool.exe
+             (Ngoài ra nếu CI đã bật verify_offline_build, bản build sẵn nằm trong prebuilt\).
+          EOF
+          fi
+
+          # Chuẩn hóa xuống dòng CRLF cho Windows (.bat và .txt)
+          python - <<'PY'
+          import pathlib, os
+          out = pathlib.Path(os.environ["OUT_DIR"])
+          for p in list(out.glob("*.bat")) + list(out.glob("*.txt")):
+              data = p.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n")
+              p.write_text(data, encoding="utf-8", newline="")
+          PY
+
+          {
+            echo "### Đóng gói xong bộ Rust Offline cho Windows 10"
+            echo "- **Gói:** \`${{ steps.rust_msi.outputs.pkg_name }}\`"
+            echo "- **Rust:** \`${RUST_VER}\` (\`${TARGET}\`)"
+            echo "- **Bộ cài:** \`installer/${MSI_NAME}\` (đã kiểm tra SHA-256)"
+            if [ "$HAS_PROJECT" = "1" ]; then
+              echo "- **Source + Crates offline:** \`project/\` (đã chạy \`cargo vendor\` + \`.cargo/config.toml\`)"
+              echo "- **Script cài & build nhanh:** \`1_cai_dat_rust.bat\`, \`2_build_offline.bat\`"
+            else
+              echo "- **Script cài nhanh:** \`1_cai_dat_rust.bat\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tải bộ Rust Offline lên Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: test-results
-          path: Bin/tests/test_results.xml
+          name: ${{ steps.rust_msi.outputs.pkg_name }}
+          path: dist/${{ steps.rust_msi.outputs.pkg_name }}
+          retention-days: 30
+          if-no-files-found: error
