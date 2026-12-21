@@ -34,7 +34,7 @@ jobs:
           SRC_TAR="rust-src-${RUST_VER}.tar.gz"
           SRC_URL="https://static.rust-lang.org/dist/${SRC_TAR}"
           PKG_NAME="win7-patch-only-gnu-${RUST_VER}"
-          OUT_DIR="$GITHUB_WORKSPACE/dist/${PKG_NAME}"
+          OUT_DIR="$(cygpath -m "$GITHUB_WORKSPACE")/dist/${PKG_NAME}"
 
           rm -rf "$GITHUB_WORKSPACE/dist"
           mkdir -p "$OUT_DIR/patch"
@@ -45,12 +45,12 @@ jobs:
           (
             cd "$OUT_DIR/patch"
             sha256sum -c "${SRC_TAR}.sha256"
-            tar -tzf "${SRC_TAR}" | grep -q "rust-src/lib/rustlib/src/rust/library/Cargo.toml"
+            tar -tzf "${SRC_TAR}" | grep "rust-src/lib/rustlib/src/rust/library/Cargo.toml" > /dev/null
           )
 
           echo "== 2. Vendor riêng các crate phụ thuộc của std =="
-          SYSROOT_POSIX=$(cygpath -u "$(rustc --print sysroot)")
-          STD_TOML="${SYSROOT_POSIX}/lib/rustlib/src/rust/library/Cargo.toml"
+          SYSROOT_WIN=$(cygpath -m "$(rustc --print sysroot)")
+          STD_TOML="${SYSROOT_WIN}/lib/rustlib/src/rust/library/Cargo.toml"
 
           RUSTC_BOOTSTRAP=1 cargo vendor --versioned-dirs --manifest-path "$STD_TOML" "$OUT_DIR/std_vendor" > /dev/null
           echo "Đã vendor $(find "$OUT_DIR/std_vendor" -maxdepth 1 -mindepth 1 -type d | wc -l) crates của std."
@@ -84,10 +84,10 @@ jobs:
           replace-with = "vendored-sources"
 
           [source.vendored-sources]
-          directory = "$(cygpath -m "$OUT_DIR/std_vendor")"
+          directory = "${OUT_DIR}/std_vendor"
           EOF
 
-          EMPTY_CARGO="$GITHUB_WORKSPACE/_empty_cargo_home"
+          EMPTY_CARGO="$(cygpath -m "$GITHUB_WORKSPACE")/_empty_cargo_home"
           rm -rf "$EMPTY_CARGO" && mkdir -p "$EMPTY_CARGO"
 
           (
@@ -102,7 +102,7 @@ jobs:
           if command -v objdump >/dev/null 2>&1; then
             IMPORTS=$(objdump -p "$EXE" || true)
             for forbidden in "api-ms-win-core-synch-l1-2-0.dll" "bcryptprimitives.dll" "WaitOnAddress" "GetSystemTimePreciseAsFileTime"; do
-              if echo "$IMPORTS" | grep -qi "$forbidden"; then
+              if printf '%s\n' "$IMPORTS" | grep -i "$forbidden" > /dev/null; then
                 echo "::error::Phát hiện import không tương thích Windows 7: $forbidden"
                 exit 1
               fi
