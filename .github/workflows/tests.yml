@@ -327,7 +327,7 @@ jobs:
             RUSTC_BOOTSTRAP=1 cargo vendor --versioned-dirs --manifest-path "$STD_TOML" "$STD_VENDOR_TMP" > /dev/null
           fi
 
-          FULL_VENDOR="$FULL_VENDOR" OUT_NEW="$OUT_DIR/vendor_new" STD_VENDOR_TMP="$STD_VENDOR_TMP" SKIP_RSLT="$SKIP_RSLT" python - <<'PY'
+          PYTHONIOENCODING=utf-8 FULL_VENDOR="$FULL_VENDOR" OUT_NEW="$OUT_DIR/vendor_new" STD_VENDOR_TMP="$STD_VENDOR_TMP" SKIP_RSLT="$SKIP_RSLT" python - <<'PY'
           import os, pathlib, shutil, tomllib
 
           def pkg_key(crate_dir: pathlib.Path):
@@ -375,7 +375,7 @@ jobs:
               shutil.copytree(d, out_new / d.name)
               kept += 1
 
-          print(f"Tổng crates superpack: {total} | Đã bỏ qua (đã có): {skipped} | Chỉ giữ lại (mới): {kept}")
+          print(f"Total superpack crates: {total} | Skipped (existing): {skipped} | Kept (new only): {kept}")
           PY
 
           NEW_COUNT=$(find "$OUT_DIR/vendor_new" -maxdepth 1 -mindepth 1 -type d | wc -l)
