@@ -1,4 +1,4 @@
-name: Tải Patch Win7 siêu nhẹ (chỉ rust-src + std_vendor)
+name: Tải Vendor Superpack (CHỈ các crate chưa có)
 
 on:
   workflow_dispatch:
@@ -8,75 +8,301 @@ on:
         required: true
         default: "1.100.1"
         type: string
+      skip_existing_std:
+        description: "Bỏ qua các crate của std (bật nếu bạn đã có sẵn std_vendor trên máy)"
+        required: true
+        default: true
+        type: boolean
+      skip_existing_rslt_tool:
+        description: "Bỏ qua 146 crate đã có trong rslt_tool/Cargo.lock (bật nếu bạn đã có sẵn project/vendor)"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  pack-win7-delta:
-    name: Tải Patch Win7 (~10MB) cho Rust ${{ inputs.rust_version }} GNU
+  pack-superpack-delta:
+    name: Tải các crate còn thiếu (Rust ${{ inputs.rust_version }} GNU)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
-      - name: Cài đúng phiên bản Rust GNU + rust-src trên runner
+      - name: Cài Python (lọc bỏ crate đã có)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cài đúng phiên bản Rust GNU trên runner
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ inputs.rust_version }}-x86_64-pc-windows-gnu
-          components: rust-src
+          components: ${{ inputs.skip_existing_std && 'rust-src' || '' }}
 
-      - name: Tải rust-src và vendor riêng các crate của thư viện chuẩn std
+      - name: Tạo Cargo.toml (rust_offline_superpack) và danh sách crate đã có
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _superpack && mkdir -p _superpack/src
+          echo 'fn main() {}' > _superpack/src/main.rs
+
+          cat <<'EOF' > _superpack/Cargo.toml
+          [package]
+          name = "rust_offline_superpack"
+          version = "1.1.0"
+          edition = "2021"
+          description = "Kho thu vien Rust da nang cho build offline (Slint, egui, Win32 GUI, Excel, CSV, PDF, Anh, Web, SQLite, CLI)"
+
+          [dependencies]
+          # --- 1. Excel, CSV & Bảng tính ---
+          umya-spreadsheet = "2.3"   # Đọc/sửa/ghi .xlsx giữ nguyên format, chèn ảnh (khớp rslt_tool)
+          calamine = "0.26"          # Đọc siêu nhanh .xlsx, .xls, .xlsb, .ods
+          rust_xlsxwriter = "0.84"   # Tạo file .xlsx mới cực nhanh, nhẹ
+          csv = "1"                  # Đọc/ghi CSV (khớp rslt_tool)
+
+          # --- 2. Xử lý ảnh, Nén file & PDF (thuần Rust) ---
+          image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff"] }
+          zip = { version = "2", default-features = false, features = ["deflate"] }
+          lopdf = "0.34"             # Đọc, ghép, tách, sửa PDF thuần Rust
+          printpdf = "0.7"           # Tạo báo cáo PDF thuần Rust
+
+          # --- 3. JSON, TOML, XML, Văn bản & Bảng mã ---
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"           # Đọc/ghi JSON
+          toml = "0.8"               # Đọc/ghi file cấu hình .toml
+          quick-xml = { version = "0.37", features = ["serialize"] }
+          regex = "1"                # Biểu thức chính quy lọc log/chuỗi
+          encoding_rs = "0.8"        # Đọc UTF-16, Shift-JIS, Windows-1258...
+          base64 = "0.22"            # Mã hóa/giải mã Base64
+
+          # --- 4. Đa luồng, File, CLI, Thời gian & Log ---
+          rayon = "1"                # Đa luồng max CPU (.par_iter())
+          walkdir = "2"              # Duyệt thư mục đệ quy
+          glob = "0.3"               # Tìm file theo wildcard (*.rslt, *.xlsx...)
+          chrono = { version = "0.4", features = ["serde"] }
+          clap = { version = "4", features = ["derive"] }
+          anyhow = "1"               # Xử lý lỗi gọn cho app
+          thiserror = "2"            # Tự định nghĩa enum lỗi
+          indicatif = "0.17"         # Thanh tiến trình terminal
+          log = "0.4"
+          env_logger = "0.11"
+
+          # --- 5. Web Server nội bộ, Async & HTTP Client (không cần OpenSSL) ---
+          tokio = { version = "1", features = ["full"] }
+          axum = "0.7"               # Tạo web app / API nội bộ cực nhanh
+          tower-http = { version = "0.6", features = ["fs", "cors"] }
+          ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+          # --- 6. Database SQLite & Hash / ID ---
+          rusqlite = { version = "0.32", features = ["bundled"] }  # SQLite nhúng sẵn, không cần DLL ngoài
+          sha2 = "0.10"
+          md-5 = "0.10"
+          hex = "0.4"
+          rand = "0.8"
+          uuid = { version = "1", features = ["v4"] }
+
+          # --- 7. Giao diện Desktop thuần Rust (đẹp, không cần trình duyệt / WebView2) ---
+          slint = { version = "1.9", features = ["renderer-software"] }  # Cực đẹp, có software renderer chạy ổn trên Win 7 yếu GPU
+          eframe = "0.29"                                                # egui: code 100% Rust, dark mode đẹp, hợp tool kỹ thuật
+          egui_extras = "0.29"                                           # Bảng dữ liệu (TableBuilder), layout nâng cao cho egui
+
+          # --- 8. Giao diện & API Windows Native (tương thích Windows 7+) ---
+          [target.'cfg(windows)'.dependencies]
+          native-windows-gui = "1.0.13"   # GUI Win32 nhẹ, chạy tốt từ Win 7 (khớp rslt_tool)
+          rfd = "0.15"                    # Hộp thoại chọn file/folder native Windows
+          winapi = { version = "0.3", features = ["winuser", "shellapi", "processthreadsapi", "winbase"] }
+
+          [build-dependencies]
+          slint-build = "1.9"             # Biên dịch file giao diện .slint sang Rust lúc build
+
+          [profile.release]
+          opt-level = 3
+          lto = "thin"
+          codegen-units = 4
+          strip = true
+          EOF
+
+          cat <<'EOF' > _superpack/existing_rslt_tool.txt
+          adler2@2.0.1
+          aes@0.8.4
+          ahash@0.8.17
+          aho-corasick@1.1.5
+          android_system_properties@0.1.7
+          ar_archive_writer@0.5.5
+          arbitrary@1.5.0
+          autocfg@1.5.2
+          base64@0.22.1
+          bit-set@0.8.0
+          bit-vec@0.8.0
+          bitflags@1.3.2
+          bitflags@2.13.2
+          block-buffer@0.10.4
+          block-padding@0.3.3
+          bumpalo@3.20.4
+          bytemuck@1.25.2
+          byteorder@1.5.1
+          byteorder-lite@0.1.0
+          cbc@0.1.2
+          cc@1.15.0
+          cfb@0.10.0
+          cfg-if@1.0.5
+          chrono@0.4.46
+          cipher@0.4.4
+          core-foundation-sys@0.8.7
+          core_detect@1.0.0
+          cpufeatures@0.2.17
+          crc32fast@1.5.6
+          crossbeam-utils@0.8.23
+          crypto-common@0.1.7
+          csv@1.4.0
+          csv-core@0.1.13
+          derive_arbitrary@1.5.0
+          digest@0.10.7
+          doc-comment@0.3.4
+          encoding_rs@0.8.44
+          equivalent@1.0.3
+          fancy-regex@0.14.0
+          fdeflate@0.3.7
+          find-msvc-tools@0.1.18
+          flate2@1.1.11
+          fnv@1.0.7
+          futures-core@0.3.34
+          futures-task@0.3.34
+          futures-util@0.3.34
+          generic-array@0.14.7
+          getrandom@0.2.17
+          getrandom@0.4.4
+          hashbrown@0.17.2
+          hmac@0.12.1
+          html_parser@0.7.0
+          iana-time-zone@0.1.65
+          iana-time-zone-haiku@0.1.2
+          image@0.25.10
+          imagesize@0.14.0
+          indexmap@2.15.0
+          inout@0.1.4
+          itoa@1.0.19
+          js-sys@0.3.107
+          lazy_static@1.5.1
+          libc@0.2.192
+          libm@0.1.4
+          log@0.4.35
+          md-5@0.10.6
+          memchr@2.8.4
+          miniz_oxide@0.8.9
+          miniz_oxide@0.9.1
+          moxcms@0.8.2
+          multiversion_no_op@1.0.0
+          native-windows-gui@1.0.13
+          newline-converter@0.2.2
+          num-traits@0.2.19
+          object@0.39.1
+          once_cell@1.21.4
+          pest@2.9.7
+          pest_derive@2.9.7
+          pest_generator@2.9.7
+          pest_meta@2.9.7
+          pest_stack_guard@1.0.1
+          pin-project-lite@0.2.19
+          plotters@0.3.7
+          plotters-backend@0.3.7
+          png@0.18.1
+          proc-macro2@1.0.107
+          psm@0.1.32
+          pxfm@0.2.2
+          quick-xml@0.37.5
+          quote@1.0.47
+          r-efi@7.2.0
+          regex@1.13.2
+          regex-automata@0.4.19
+          regex-syntax@0.8.12
+          rustversion@1.0.23
+          ryu@1.0.23
+          scopeguard@1.2.0
+          serde@1.0.230
+          serde_core@1.0.230
+          serde_derive@1.0.230
+          serde_json@1.0.157
+          sha2@0.10.9
+          shlex@2.0.1
+          simd-adler32@0.3.10
+          simdutf8@0.1.5
+          slab@0.4.12
+          stacker@0.1.25
+          stretch@0.3.2
+          subtle@2.6.1
+          syn@2.0.119
+          syn@3.0.10
+          thin-vec@0.2.21
+          thiserror@1.0.69
+          thiserror-impl@1.0.69
+          thousands@0.2.0
+          typenum@1.20.1
+          ucd-trie@0.1.8
+          umya-spreadsheet@2.3.3
+          unicode-ident@1.0.27
+          unicode-segmentation@1.14.0
+          uuid@1.29.3
+          version_check@0.9.5
+          wasi@0.11.1+wasi-snapshot-preview1
+          wasm-bindgen@0.2.130
+          wasm-bindgen-macro@0.2.130
+          wasm-bindgen-macro-support@0.2.130
+          wasm-bindgen-shared@0.2.130
+          web-sys@0.3.107
+          winapi@0.3.9
+          winapi-build@0.1.1
+          winapi-i686-pc-windows-gnu@0.4.0
+          winapi-x86_64-pc-windows-gnu@0.4.0
+          windows-core@0.62.2
+          windows-implement@0.60.2
+          windows-interface@0.59.3
+          windows-link@0.2.1
+          windows-result@0.4.1
+          windows-strings@0.5.1
+          windows-sys@0.61.2
+          zerocopy@0.8.66
+          zerocopy-derive@0.8.66
+          zip@2.6.1
+          zlib-rs@0.6.10
+          zmij@1.0.23
+          zopfli@0.8.4
+          zune-core@0.5.5
+          zune-jpeg@0.5.17
+          EOF
+
+      - name: Vendor, kiểm tra offline và lọc giữ CHỈ các crate chưa có
         id: pack
         shell: bash
+        env:
+          SKIP_STD: ${{ inputs.skip_existing_std }}
+          SKIP_RSLT: ${{ inputs.skip_existing_rslt_tool }}
         run: |
           set -euo pipefail
           RUST_VER=$(rustc --version | awk '{print $2}')
-          SRC_TAR="rust-src-${RUST_VER}.tar.gz"
-          SRC_URL="https://static.rust-lang.org/dist/${SRC_TAR}"
-          PKG_NAME="win7-patch-only-gnu-${RUST_VER}"
+          PKG_NAME="superpack-vendor-ONLY-NEW-gnu-${RUST_VER}"
           OUT_DIR="$(cygpath -m "$GITHUB_WORKSPACE")/dist/${PKG_NAME}"
+          FULL_VENDOR="$(cygpath -m "$GITHUB_WORKSPACE")/_full_vendor"
 
-          rm -rf "$GITHUB_WORKSPACE/dist"
-          mkdir -p "$OUT_DIR/patch"
+          rm -rf "$GITHUB_WORKSPACE/dist" "$FULL_VENDOR"
+          mkdir -p "$OUT_DIR/vendor_new"
 
-          echo "== 1. Tải ${SRC_TAR} =="
-          curl -fSL --retry 3 --retry-delay 5 "$SRC_URL" -o "$OUT_DIR/patch/${SRC_TAR}"
-          curl -fSL --retry 3 --retry-delay 5 "${SRC_URL}.sha256" -o "$OUT_DIR/patch/${SRC_TAR}.sha256"
           (
-            cd "$OUT_DIR/patch"
-            sha256sum -c "${SRC_TAR}.sha256"
-            tar -tzf "${SRC_TAR}" | grep "rust-src/lib/rustlib/src/rust/library/Cargo.toml" > /dev/null
+            cd _superpack
+            echo "== 1. Sinh Cargo.lock =="
+            cargo generate-lockfile
+            echo "== 2. Tải toàn bộ crates để kiểm tra offline =="
+            cargo vendor --versioned-dirs "$FULL_VENDOR" > /dev/null
+            cp Cargo.toml "$OUT_DIR/Cargo.toml"
+            cp Cargo.lock "$OUT_DIR/Cargo.lock"
           )
 
-          echo "== 2. Vendor riêng các crate phụ thuộc của std =="
-          SYSROOT_WIN=$(cygpath -m "$(rustc --print sysroot)")
-          STD_TOML="${SYSROOT_WIN}/lib/rustlib/src/rust/library/Cargo.toml"
-
-          RUSTC_BOOTSTRAP=1 cargo vendor --versioned-dirs --manifest-path "$STD_TOML" "$OUT_DIR/std_vendor" > /dev/null
-          echo "Đã vendor $(find "$OUT_DIR/std_vendor" -maxdepth 1 -mindepth 1 -type d | wc -l) crates của std."
-
-          {
-            echo "version=${RUST_VER}"
-            echo "src_tar=${SRC_TAR}"
-            echo "pkg_name=${PKG_NAME}"
-            echo "out_dir=${OUT_DIR}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Kiểm tra build thử 100% offline cho Win7 chỉ với std_vendor
-        shell: bash
-        env:
-          OUT_DIR: ${{ steps.pack.outputs.out_dir }}
-        run: |
-          set -euo pipefail
-          rm -rf _verify_win7 && mkdir -p _verify_win7/src _verify_win7/.cargo
-          cat <<'EOF' > _verify_win7/Cargo.toml
-          [package]
-          name = "win7_smoke"
-          version = "0.1.0"
-          edition = "2021"
-          EOF
-          echo 'fn main() { println!("win7 ok"); }' > _verify_win7/src/main.rs
-          cat <<EOF > _verify_win7/.cargo/config.toml
+          # Kiểm tra đủ crates khi cách ly CARGO_HOME
+          EMPTY_CARGO="$(cygpath -m "$GITHUB_WORKSPACE")/_empty_cargo_home"
+          rm -rf "$EMPTY_CARGO" && mkdir -p "$EMPTY_CARGO"
+          mkdir -p _superpack/.cargo
+          cat <<EOF > _superpack/.cargo/config.toml
           [net]
           offline = true
 
@@ -84,165 +310,109 @@ jobs:
           replace-with = "vendored-sources"
 
           [source.vendored-sources]
-          directory = "${OUT_DIR}/std_vendor"
+          directory = "${FULL_VENDOR}"
           EOF
-
-          EMPTY_CARGO="$(cygpath -m "$GITHUB_WORKSPACE")/_empty_cargo_home"
-          rm -rf "$EMPTY_CARGO" && mkdir -p "$EMPTY_CARGO"
-
           (
-            cd _verify_win7
-            CARGO_HOME="$EMPTY_CARGO" RUSTC_BOOTSTRAP=1 cargo build --release --offline \
-              --target x86_64-win7-windows-gnu \
-              -Z build-std=std,panic_unwind
+            cd _superpack
+            CARGO_HOME="$EMPTY_CARGO" cargo metadata --offline --locked --format-version 1 > /dev/null
           )
 
-          EXE="_verify_win7/target/x86_64-win7-windows-gnu/release/win7_smoke.exe"
-          test -f "$EXE"
-          if command -v objdump >/dev/null 2>&1; then
-            IMPORTS=$(objdump -p "$EXE" || true)
-            for forbidden in "api-ms-win-core-synch-l1-2-0.dll" "bcryptprimitives.dll" "WaitOnAddress" "GetSystemTimePreciseAsFileTime"; do
-              if printf '%s\n' "$IMPORTS" | grep -i "$forbidden" > /dev/null; then
-                echo "::error::Phát hiện import không tương thích Windows 7: $forbidden"
-                exit 1
-              fi
-            done
-            echo "PE imports sạch 100% cho Windows 7!"
+          # Lọc bỏ các crate đã có (rslt_tool/Cargo.lock và/hoặc std_vendor)
+          STD_VENDOR_TMP=""
+          if [ "$SKIP_STD" = "true" ]; then
+            SYSROOT_WIN=$(cygpath -m "$(rustc --print sysroot)")
+            STD_TOML="${SYSROOT_WIN}/lib/rustlib/src/rust/library/Cargo.toml"
+            STD_VENDOR_TMP="$(cygpath -m "$GITHUB_WORKSPACE")/_std_vendor_ref"
+            rm -rf "$STD_VENDOR_TMP"
+            RUSTC_BOOTSTRAP=1 cargo vendor --versioned-dirs --manifest-path "$STD_TOML" "$STD_VENDOR_TMP" > /dev/null
           fi
 
-      - name: Tạo script build_win7_offline.bat và merge_std_vendor.ps1
-        shell: bash
-        env:
-          OUT_DIR: ${{ steps.pack.outputs.out_dir }}
-          SRC_TAR: ${{ steps.pack.outputs.src_tar }}
-          RUST_VER: ${{ steps.pack.outputs.version }}
-        run: |
-          set -euo pipefail
+          FULL_VENDOR="$FULL_VENDOR" OUT_NEW="$OUT_DIR/vendor_new" STD_VENDOR_TMP="$STD_VENDOR_TMP" SKIP_RSLT="$SKIP_RSLT" python - <<'PY'
+          import os, pathlib, shutil, tomllib
 
-          cat <<'EOF' > "$OUT_DIR/merge_std_vendor.ps1"
-          param(
-              [Parameter(Mandatory=$true)][string]$ProjectVendor,
-              [Parameter(Mandatory=$true)][string]$StdVendor
-          )
-          $ErrorActionPreference = "Stop"
+          def pkg_key(crate_dir: pathlib.Path):
+              toml_path = crate_dir / "Cargo.toml"
+              if not toml_path.is_file():
+                  return None
+              try:
+                  data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                  pkg = data.get("package", {})
+                  name, ver = pkg.get("name"), pkg.get("version")
+                  if name and ver:
+                      return f"{name}@{ver}"
+              except Exception:
+                  return None
+              return None
 
-          function Get-PkgKey([string]$DirPath) {
-              $toml = Join-Path $DirPath "Cargo.toml"
-              if (-not (Test-Path $toml)) { return $null }
-              $txt = Get-Content -Raw -Encoding UTF8 $toml
-              if ($txt -match '(?m)^name\s*=\s*"([^"]+)"') { $name = $Matches[1] } else { return $null }
-              if ($txt -match '(?m)^version\s*=\s*"([^"]+)"') { $ver = $Matches[1] } else { return $null }
-              return "$name@$ver"
-          }
+          skip = set()
+          if os.environ.get("SKIP_RSLT") == "true":
+              for line in pathlib.Path("_superpack/existing_rslt_tool.txt").read_text(encoding="utf-8").splitlines():
+                  line = line.strip()
+                  if line:
+                      skip.add(line)
 
-          if (-not (Test-Path $ProjectVendor)) {
-              New-Item -ItemType Directory -Path $ProjectVendor | Out-Null
-          }
+          std_ref = os.environ.get("STD_VENDOR_TMP", "").strip()
+          if std_ref:
+              std_path = pathlib.Path(std_ref)
+              for d in std_path.iterdir():
+                  if d.is_dir():
+                      k = pkg_key(d)
+                      if k:
+                          skip.add(k)
 
-          $existing = @{}
-          Get-ChildItem -Directory $ProjectVendor | ForEach-Object {
-              $k = Get-PkgKey $_.FullName
-              if ($k) { $existing[$k] = $true }
-          }
+          full_path = pathlib.Path(os.environ["FULL_VENDOR"])
+          out_new = pathlib.Path(os.environ["OUT_NEW"])
 
-          $added = 0
-          Get-ChildItem -Directory $StdVendor | ForEach-Object {
-              $k = Get-PkgKey $_.FullName
-              if ($k -and -not $existing.ContainsKey($k)) {
-                  $dest = Join-Path $ProjectVendor $_.Name
-                  Copy-Item -Recurse -Force $_.FullName $dest
-                  $added++
-              }
-          }
-          Write-Host "Da bo sung $added crate cua std vao $ProjectVendor (khong ghi de crate da co)."
+          total = kept = skipped = 0
+          for d in sorted(full_path.iterdir()):
+              if not d.is_dir():
+                  continue
+              total += 1
+              k = pkg_key(d)
+              if k and k in skip:
+                  skipped += 1
+                  continue
+              shutil.copytree(d, out_new / d.name)
+              kept += 1
+
+          print(f"Tổng crates superpack: {total} | Đã bỏ qua (đã có): {skipped} | Chỉ giữ lại (mới): {kept}")
+          PY
+
+          NEW_COUNT=$(find "$OUT_DIR/vendor_new" -maxdepth 1 -mindepth 1 -type d | wc -l)
+          echo "Đã đóng gói ${NEW_COUNT} crates MỚI vào vendor_new/"
+
+          cat <<EOF > "$OUT_DIR/HUONG_DAN_GOP_VENDOR.txt"
+          GÓI VENDOR DELTA — CHỈ GỒM ${NEW_COUNT} CRATES MỚI CHƯA CÓ
+          ==========================================================
+          1. Mở thư mục vendor_new\ trong gói này.
+          2. Chọn tất cả (Ctrl+A) → Copy (Ctrl+C).
+          3. Dán (Ctrl+V) vào thư mục vendor chung trên máy Win 10 của bạn
+             (ví dụ project\vendor\ hoặc C:\rust-vendor\).
+             - Nếu Windows hỏi trùng file, chọn "Skip these files".
+          4. Trong dự án offline mới, trỏ .cargo\config.toml về đúng thư mục vendor đó:
+
+             [net]
+             offline = true
+
+             [source.crates-io]
+             replace-with = "vendored-sources"
+
+             [source.vendored-sources]
+             directory = "C:/duong/dan/toi/vendor"
           EOF
-
-          cat <<EOF > "$OUT_DIR/build_win7_offline.bat"
-          @echo off
-          setlocal EnableExtensions
-          chcp 65001 >nul
-          echo ============================================================
-          echo   PATCH & BUILD RSLT_TOOL OFFLINE CHO WINDOWS 7 (RUST ${RUST_VER})
-          echo ============================================================
-
-          if exist "C:\\Users\\TrungAnnh\\AppData\\Local\\Programs\\Rust stable GNU 1.100\\bin" (
-              set "PATH=C:\\Users\\TrungAnnh\\AppData\\Local\\Programs\\Rust stable GNU 1.100\\bin;C:\\Users\\TrungAnnh\\AppData\\Local\\Programs\\Rust stable GNU 1.100\\lib\\rustlib\\x86_64-pc-windows-gnu\\bin\\self-contained;%PATH%"
-          )
-          if exist "C:\\Users\\TrungAnnh\\AppData\\Local\\Nuitka\\Nuitka\\Cache\\downloads\\gcc\\x86_64\\14.2.0posix-19.1.1-12.0.0-msvcrt-r2\\mingw64\\x86_64-w64-mingw32\\bin" (
-              set "PATH=C:\\Users\\TrungAnnh\\AppData\\Local\\Nuitka\\Nuitka\\Cache\\downloads\\gcc\\x86_64\\14.2.0posix-19.1.1-12.0.0-msvcrt-r2\\mingw64\\x86_64-w64-mingw32\\bin;%PATH%"
-          )
-
-          where rustc >nul 2>&1
-          if errorlevel 1 (
-              echo [LOI] Khong tim thay rustc trong PATH!
-              pause
-              exit /b 1
-          )
-
-          for /f "delims=" %%i in ('rustc --print sysroot') do set "RUST_SYSROOT=%%i"
-          rustc --version
-          cargo --version
-          echo Sysroot: %RUST_SYSROOT%
-          echo.
-
-          if not exist "%RUST_SYSROOT%\\lib\\rustlib\\src\\rust\\library\\Cargo.toml" (
-              echo [1/3] Giai nen patch\\${SRC_TAR} vao %RUST_SYSROOT% ...
-              "%SystemRoot%\\System32\\tar.exe" -xzf "%~dp0patch\\${SRC_TAR}" --strip-components=2 -C "%RUST_SYSROOT%"
-              if errorlevel 1 (
-                  echo [LOI] Khong giai nen duoc patch\\${SRC_TAR}. Thu chay bang Run as administrator.
-                  pause
-                  exit /b 1
-              )
-          )
-
-          if not exist "%~dp0project\\Cargo.toml" (
-              echo [LOI] Khong thay thu muc project\\ canh file .bat nay!
-              echo Hay giai nen goi patch nay CHUNG thu muc chua thu muc project\\ (noi co 2_build_offline.bat).
-              pause
-              exit /b 1
-          )
-
-          echo [2/3] Gop cac crate con thieu cua std vao project\\vendor\\ ...
-          powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0merge_std_vendor.ps1" -ProjectVendor "%~dp0project\\vendor" -StdVendor "%~dp0std_vendor"
-          if errorlevel 1 (
-              echo [LOI] Gop std_vendor that bai.
-              pause
-              exit /b 1
-          )
-
-          echo.
-          echo [3/3] Dang build rslt_tool.exe cho Windows 7 (100%% offline)...
-          cd /d "%~dp0project"
-          set "RUSTC_BOOTSTRAP=1"
-          cargo build --release --offline --target x86_64-win7-windows-gnu -Z build-std=std,panic_unwind
-          if errorlevel 1 (
-              echo.
-              echo [LOI] Build that bai. Kiem tra thong bao loi phia tren.
-              pause
-              exit /b 1
-          )
-
-          echo.
-          echo ============================================================
-          echo   BUILD THANH CONG (CHAY DUOC TREN WINDOWS 7 + WINDOWS 10)!
-          echo   File EXE: project\\target\\x86_64-win7-windows-gnu\\release\\rslt_tool.exe
-          echo ============================================================
-          pause
-          EOF
-
-          for f in "$OUT_DIR"/*.bat "$OUT_DIR"/*.ps1; do
-            [ -f "$f" ] || continue
-            awk '{ sub(/\r$/, ""); printf "%s\r\n", $0 }' "$f" > "${f}.tmp" && mv "${f}.tmp" "$f"
-          done
+          awk '{ sub(/\r$/, ""); printf "%s\r\n", $0 }' "$OUT_DIR/HUONG_DAN_GOP_VENDOR.txt" > "$OUT_DIR/HUONG_DAN_GOP_VENDOR.txt.tmp"
+          mv "$OUT_DIR/HUONG_DAN_GOP_VENDOR.txt.tmp" "$OUT_DIR/HUONG_DAN_GOP_VENDOR.txt"
 
           {
-            echo "### Đóng gói xong Patch Win7 siêu nhẹ (chỉ tải phần mới)"
-            echo "- **Gói:** \`${{ steps.pack.outputs.pkg_name }}\`"
-            echo "- **Gồm:** \`patch/${SRC_TAR}\` + \`std_vendor/\` + \`merge_std_vendor.ps1\` + \`build_win7_offline.bat\`"
-            echo "- **Cách dùng:** Giải nén đè vào đúng thư mục đang chứa \`project\\\` trên máy Win 10 rồi nhấp đúp \`build_win7_offline.bat\`."
+            echo "### Đóng gói xong Superpack Vendor (CHỈ crate mới)"
+            echo "- **Gói:** \`${PKG_NAME}\`"
+            echo "- **Crates mới tải về:** \`${NEW_COUNT}\`"
+            echo "- **Đã bỏ qua:** \`rslt_tool/Cargo.lock\` (146 crates: \`${SKIP_RSLT}\`) & \`std_vendor\` (\`${SKIP_STD}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Tải gói Patch Win7 siêu nhẹ lên Artifacts
+          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Tải gói Vendor MỚI lên Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.pack.outputs.pkg_name }}
