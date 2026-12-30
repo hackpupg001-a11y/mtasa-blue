@@ -1,14 +1,14 @@
-name: Build RSLT Tool (Rust) từ link Google Drive
+name: Build Rust App từ link Google Drive
 
 on:
   workflow_dispatch:
     inputs:
       drive_url:
-        description: "Link Google Drive tới file .zip (hoặc thư mục) chứa source rslt_tool. Chia sẻ: 'Bất kỳ ai có đường liên kết'"
+        description: "Link Google Drive tới file .zip (hoặc thư mục) chứa source Rust. Chia sẻ: 'Bất kỳ ai có đường liên kết'"
         required: true
         type: string
       target:
-        description: "Build cho hệ điều hành nào (GUI chỉ chạy trên Windows 7+; Linux chỉ build bản dòng lệnh --cli)"
+        description: "Build cho hệ điều hành nào"
         required: true
         type: choice
         default: windows
@@ -72,7 +72,7 @@ jobs:
           fi
           ls -la _dl
 
-      - name: Giải nén và tìm Cargo.toml của rslt_tool
+      - name: Giải nén và tìm Cargo.toml
         id: locate
         shell: bash
         run: |
@@ -88,116 +88,4 @@ jobs:
           else
             cp -r _dl/. _src/
           fi
-          # Ưu tiên Cargo.toml có package tên rslt_tool; nếu không có thì lấy Cargo.toml nông nhất.
-          CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' -exec grep -l '^name *= *"rslt_tool"' {} + | awk '{ print length($0) " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)
-          if [ -z "$CARGO" ]; then
-            CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' | awk '{ print length($0) " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)
-          fi
-          if [ -z "$CARGO" ]; then
-            echo "::error::Không thấy Cargo.toml trong source đã giải nén."
-            exit 1
-          fi
-          DIR=$(dirname "$CARGO")
-          echo "Thư mục project: $DIR"
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Cài Rust (nightly + rust-src cho Windows 7)
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
-
-      - name: Tạo Cargo.lock (nếu source chưa có)
-        shell: bash
-        working-directory: ${{ steps.locate.outputs.dir }}
-        run: |
-          set -euo pipefail
-          if [ ! -f Cargo.lock ]; then
-            cargo generate-lockfile
-          fi
-
-      - name: Cache thư viện Rust
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "${{ steps.locate.outputs.dir }} -> target"
-
-      - name: Chạy test
-        if: ${{ inputs.run_tests }}
-        shell: bash
-        working-directory: ${{ steps.locate.outputs.dir }}
-        run: |
-          set -euo pipefail
-          cargo test --release
-
-      - name: Build release
-        shell: bash
-        working-directory: ${{ steps.locate.outputs.dir }}
-        run: |
-          set -euo pipefail
-          rustc --version
-          cargo --version
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            RUSTFLAGS="-C target-feature=+crt-static" \
-              cargo build --release --target x86_64-win7-windows-msvc -Z build-std=std,panic_unwind
-          else
-            cargo build --release
-          fi
-
-      - name: Kiểm tra PE imports tương thích Windows 7
-        if: runner.os == 'Windows'
-        shell: pwsh
-        working-directory: ${{ steps.locate.outputs.dir }}
-        run: |
-          $exe = "target/x86_64-win7-windows-msvc/release/rslt_tool.exe"
-          Get-Item $exe
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
-          if ($dumpbin) {
-            $imports = & $dumpbin /imports $exe | Out-String
-            $forbidden = @("api-ms-win-core-synch-l1-2-0.dll", "bcryptprimitives.dll", "VCRUNTIME140.dll", "WaitOnAddress", "GetSystemTimePreciseAsFileTime")
-            foreach ($f in $forbidden) {
-              if ($imports -match [regex]::Escape($f)) {
-                throw "Phát hiện import không tương thích Windows 7: $f"
-              }
-            }
-            Write-Host "OK: rslt_tool.exe sạch, tương thích Windows 7!"
-          }
-
-      - name: Đóng gói artifact
-        id: pack
-        shell: bash
-        working-directory: ${{ steps.locate.outputs.dir }}
-        run: |
-          set -euo pipefail
-          PKG="rslt_tool-${RUNNER_OS}"
-          OUT="$GITHUB_WORKSPACE/dist/$PKG"
-          rm -rf "$GITHUB_WORKSPACE/dist"
-          mkdir -p "$OUT"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            BIN="target/x86_64-win7-windows-msvc/release/rslt_tool.exe"
-            BIN_NAME="rslt_tool.exe"
-          else
-            BIN="target/release/rslt_tool"
-            BIN_NAME="rslt_tool"
-          fi
-          cp "$BIN" "$OUT/"
-          if [ -f README.md ]; then cp README.md "$OUT/README.md"; fi
-          if [ -f Cargo.lock ]; then cp Cargo.lock "$OUT/Cargo.lock.buildok"; fi
-          echo "name=$PKG" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Build xong: \`$PKG\`"
-            echo "- \`$BIN_NAME\`"
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              echo "- Target: \`x86_64-win7-windows-msvc\` (+crt-static, chạy trực tiếp trên Windows 7+)"
-            else
-              echo "- Bản Linux chỉ có chế độ dòng lệnh: \`rslt_tool --cli in.xlsx out.xlsx <RESULT> [--gage] [--all]\`"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Tải file đã build lên (Artifacts)
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.pack.outputs.name }}
-          path: dist/${{ steps.pack.outputs.name }}
-          retention-days: 30
-          if-no-files-found: error
+          CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' | awk '{ print length($0
