@@ -54,20 +54,20 @@ jobs:
           if [ -z "$FILE_ID" ] && [[ "$DRIVE_URL" =~ [?\&]id=([A-Za-z0-9_-]+) ]]; then FILE_ID="${BASH_REMATCH[1]}"; fi
           ok=0
           for attempt in 1 2 3; do
-            echo "== Lần tải $attempt =="
+            echo "== Attempt $attempt =="
             if [[ "$DRIVE_URL" == *"/folders/"* ]]; then
               gdown --folder "$DRIVE_URL" -O _dl && ok=1 && break
             elif [ -n "$FILE_ID" ]; then
               echo "File ID: $FILE_ID"
               gdown "https://drive.google.com/uc?id=${FILE_ID}" -O _dl/source.zip && ok=1 && break
             else
-              echo "::error::Không đọc được ID file từ link. Dán link dạng https://drive.google.com/file/d/<ID>/view"
+              echo "::error::Invalid Google Drive URL"
               exit 1
             fi
             sleep 10
           done
           if [ "$ok" != "1" ]; then
-            echo "::error::Không tải được từ Google Drive."
+            echo "::error::Download from Google Drive failed."
             exit 1
           fi
           ls -la _dl
@@ -76,7 +76,7 @@ jobs:
         id: locate
         shell: bash
         run: |
-          python - << 'PY'
+          PYTHONUTF8=1 python - << 'PY'
           import glob, os, shutil, sys, tomllib, zipfile
 
           shutil.rmtree("_src", ignore_errors=True)
@@ -95,14 +95,14 @@ jobs:
               if "Cargo.toml" in files:
                   found.append(os.path.join(root, "Cargo.toml"))
           if not found:
-              sys.exit("Không thấy Cargo.toml trong source đã giải nén.")
+              sys.exit("Cargo.toml not found")
 
           cargo = min(found, key=len)
           proj_dir = os.path.dirname(cargo).replace("\\", "/")
           with open(cargo, "rb") as f:
               pkg = tomllib.load(f)["package"]["name"]
 
-          print(f"Thư mục project: {proj_dir} (package: {pkg})")
+          print(f"Project dir: {proj_dir} (package: {pkg})")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"dir={proj_dir}\n")
               out.write(f"pkg={pkg}\n")
@@ -176,10 +176,10 @@ jobs:
           if [ -f Cargo.lock ]; then cp Cargo.lock "$OUT/Cargo.lock.buildok"; fi
           echo "name=$PKG" >> "$GITHUB_OUTPUT"
           {
-            echo "### Build xong: \`$PKG\`"
+            echo "### Build done: \`$PKG\`"
             echo "- \`$BIN_NAME\`"
             if [ "$RUNNER_OS" = "Windows" ]; then
-              echo "- Target: \`i686-pc-windows-msvc\` (32-bit, +crt-static, tương thích MX Component COM)"
+              echo "- Target: \`i686-pc-windows-msvc\` (32-bit, +crt-static, MX Component COM)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
