@@ -1,3 +1,77 @@
+name: Build Rust App từ link Google Drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_url:
+        description: "Link Google Drive tới file .zip (hoặc thư mục) chứa source Rust. Chia sẻ: 'Bất kỳ ai có đường liên kết'"
+        required: true
+        type: string
+      target:
+        description: "Build cho hệ điều hành nào"
+        required: true
+        type: choice
+        default: windows
+        options:
+          - windows
+          - linux
+          - both
+      run_tests:
+        description: "Chạy cargo test trước khi build"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.target == 'both' && '["windows-latest","ubuntu-latest"]' || (inputs.target == 'linux' && '["ubuntu-latest"]' || '["windows-latest"]')) }}
+
+    steps:
+      - name: Cài Python (tải Google Drive)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tải source từ Google Drive
+        shell: bash
+        env:
+          DRIVE_URL: ${{ inputs.drive_url }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade gdown
+          rm -rf _dl && mkdir -p _dl
+          FILE_ID=""
+          if [[ "$DRIVE_URL" =~ /d/([A-Za-z0-9_-]+) ]]; then FILE_ID="${BASH_REMATCH[1]}"; fi
+          if [ -z "$FILE_ID" ] && [[ "$DRIVE_URL" =~ [?\&]id=([A-Za-z0-9_-]+) ]]; then FILE_ID="${BASH_REMATCH[1]}"; fi
+          ok=0
+          for attempt in 1 2 3; do
+            echo "== Lần tải $attempt =="
+            if [[ "$DRIVE_URL" == *"/folders/"* ]]; then
+              gdown --folder "$DRIVE_URL" -O _dl && ok=1 && break
+            elif [ -n "$FILE_ID" ]; then
+              echo "File ID: $FILE_ID"
+              gdown "https://drive.google.com/uc?id=${FILE_ID}" -O _dl/source.zip && ok=1 && break
+            else
+              echo "::error::Không đọc được ID file từ link. Dán link dạng https://drive.google.com/file/d/<ID>/view"
+              exit 1
+            fi
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::Không tải được từ Google Drive."
+            exit 1
+          fi
+          ls -la _dl
+
       - name: Giải nén và tìm Cargo.toml
         id: locate
         shell: bash
@@ -33,3 +107,86 @@
               out.write(f"dir={proj_dir}\n")
               out.write(f"pkg={pkg}\n")
           PY
+
+      - name: Cài Rust (stable + target 32-bit Windows)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'Windows' && 'i686-pc-windows-msvc' || '' }}
+
+      - name: Tạo Cargo.lock (nếu source chưa có)
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+          fi
+
+      - name: Cache thư viện Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ steps.locate.outputs.dir }} -> target"
+
+      - name: Chạy test
+        if: ${{ inputs.run_tests }}
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cargo test --release --target i686-pc-windows-msvc
+          else
+            cargo test --release
+          fi
+
+      - name: Build release
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            RUSTFLAGS="-C target-feature=+crt-static" \
+              cargo build --release --target i686-pc-windows-msvc
+          else
+            cargo build --release
+          fi
+
+      - name: Đóng gói artifact
+        id: pack
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="${{ steps.locate.outputs.pkg }}"
+          PKG="${PKG_NAME}-${RUNNER_OS}"
+          OUT="$GITHUB_WORKSPACE/dist/$PKG"
+          rm -rf "$GITHUB_WORKSPACE/dist"
+          mkdir -p "$OUT"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="target/i686-pc-windows-msvc/release/${PKG_NAME}.exe"
+            BIN_NAME="${PKG_NAME}.exe"
+          else
+            BIN="target/release/${PKG_NAME}"
+            BIN_NAME="${PKG_NAME}"
+          fi
+          cp "$BIN" "$OUT/"
+          if [ -f README.md ]; then cp README.md "$OUT/README.md"; fi
+          if [ -f Cargo.lock ]; then cp Cargo.lock "$OUT/Cargo.lock.buildok"; fi
+          echo "name=$PKG" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Build xong: \`$PKG\`"
+            echo "- \`$BIN_NAME\`"
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              echo "- Target: \`i686-pc-windows-msvc\` (32-bit, +crt-static, tương thích MX Component COM)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tải file đã build lên (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: dist/${{ steps.pack.outputs.name }}
+          retention-days: 30
+          if-no-files-found: error
